@@ -425,8 +425,6 @@ static IoT_Error_t _aws_iot_mqtt_internal_read_packet(AWS_IoT_Client *pClient, T
     size_t offset = 0;
 	MQTTHeader header = {0};
 	Timer packetTimer;
-	init_timer(&packetTimer);
-	countdown_ms(&packetTimer, pClient->clientData.packetTimeoutMs);
 
 	rem_len = 0;
 	total_bytes_read = 0;
@@ -448,8 +446,11 @@ static IoT_Error_t _aws_iot_mqtt_internal_read_packet(AWS_IoT_Client *pClient, T
 		return rc;
 	}
 
+	init_timer(&packetTimer);
+	countdown_ms(&packetTimer, pClient->clientData.packetTimeoutMs);
+
 	/* 2. read the remaining length.  This is variable in itself */
-	rc = _aws_iot_mqtt_internal_decode_packet_remaining_len(pClient, &offset, &rem_len, pTimer);
+	rc = _aws_iot_mqtt_internal_decode_packet_remaining_len(pClient, &offset, &rem_len, &packetTimer);
 	if(SUCCESS != rc) {
 		return rc;
 	}
@@ -459,7 +460,7 @@ static IoT_Error_t _aws_iot_mqtt_internal_read_packet(AWS_IoT_Client *pClient, T
 		bytes_to_be_read = pClient->clientData.readBufSize;
 		do {
 			rc = pClient->networkStack.read(&(pClient->networkStack), pClient->clientData.readBuf, bytes_to_be_read,
-											pTimer, &read_len);
+											&packetTimer, &read_len);
 			if(SUCCESS == rc) {
 				total_bytes_read += read_len;
 				if((rem_len - total_bytes_read) >= pClient->clientData.readBufSize) {
@@ -484,7 +485,7 @@ static IoT_Error_t _aws_iot_mqtt_internal_read_packet(AWS_IoT_Client *pClient, T
 
 	/* 3. read the rest of the buffer using a callback to supply the rest of the data */
 	if(rem_len > 0) {
-        rc = _aws_iot_mqtt_internal_readWrapper( pClient, offset, rem_len, pTimer, &read_len );
+		rc = _aws_iot_mqtt_internal_readWrapper( pClient, offset, rem_len, &packetTimer, &read_len );
 		if(SUCCESS != rc || read_len != rem_len) {
 			return FAILURE;
 		}
