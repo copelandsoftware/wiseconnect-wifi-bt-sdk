@@ -220,6 +220,45 @@ int32_t rsi_dns_req_async(uint8_t ip_version,
  * @note       DNS mode is determined by the value of primary_server_address. If NULL, then DNS mode is set to DHCP (1), else it is set to Static IP Address (0).
  */
 
+/*
+ * Sensi fix: the driver keeps the reply-buffer pointer in nwk_app_buffer and
+ * clears it only when a DNS reply arrives (rsi_wlan.c, RSI_WLAN_RSP_DNS_QUERY).
+ * Callers pass a buffer on their own stack, so when the query timed out, or
+ * failed because another network command was in progress, a late reply was
+ * copied into a stack frame the caller had already left.  That overwrote the
+ * MQTT task's saved context (EXC_RETURN = a broker IP address) and the next
+ * context switch faulted.
+ *
+ * Now the driver only ever sees a static buffer, DNS queries are serialised,
+ * the result is copied to the caller only on success, and the pointer is
+ * cleared on failure so a late reply is dropped.
+ */
+static rsi_rsp_dns_query_t rsi_dns_static_rsp;
+#ifdef RSI_WITH_OS
+static rsi_mutex_handle_t rsi_dns_mutex;
+
+static int32_t rsi_dns_mutex_take(void)
+{
+  if (rsi_dns_mutex == NULL) {
+    rsi_mutex_handle_t created = NULL;
+    if (rsi_mutex_create(&created) != RSI_ERROR_NONE) {
+      return RSI_ERROR_IN_OS_OPERATION;
+    }
+    // Publish it atomically; if another task won the race, drop ours.
+    rsi_reg_flags_t flags = rsi_critical_section_entry();
+    const int use_created = (rsi_dns_mutex == NULL);
+    if (use_created) {
+      rsi_dns_mutex = created;
+    }
+    rsi_critical_section_exit(flags);
+    if (!use_created) {
+      rsi_mutex_destroy(&created);
+    }
+  }
+  return (rsi_mutex_lock(&rsi_dns_mutex) == RSI_ERROR_NONE) ? RSI_SUCCESS : RSI_ERROR_IN_OS_OPERATION;
+}
+#endif
+
 int32_t rsi_dns_req(uint8_t ip_version,
                     uint8_t *url_name,
                     uint8_t *primary_server_address,
@@ -237,14 +276,35 @@ int32_t rsi_dns_req(uint8_t ip_version,
     return RSI_ERROR_INVALID_PARAM;
   }
 
-  // Attach the buffer given by user
-  rsi_driver_cb_non_rom->nwk_app_buffer = (uint8_t *)dns_query_resp;
+#ifdef RSI_WITH_OS
+  status = rsi_dns_mutex_take();
+  if (status != RSI_SUCCESS) {
+    return status;
+  }
+#endif
 
-  // Length of the buffer provided by user
-  rsi_driver_cb_non_rom->nwk_app_buffer_length = length;
+  memset(&rsi_dns_static_rsp, 0, sizeof(rsi_dns_static_rsp));
+
+  // Give the driver the static buffer, never the caller's
+  rsi_driver_cb_non_rom->nwk_app_buffer        = (uint8_t *)&rsi_dns_static_rsp;
+  rsi_driver_cb_non_rom->nwk_app_buffer_length = sizeof(rsi_dns_static_rsp);
 
   //! Call ASYNC DNS QUERY
   status = rsi_dns_req_async(ip_version, url_name, primary_server_address, secondary_server_address, NULL);
+
+  if (status == RSI_SUCCESS) {
+    const uint16_t copy_length =
+      (length < sizeof(rsi_dns_static_rsp)) ? length : (uint16_t)sizeof(rsi_dns_static_rsp);
+    memcpy(dns_query_resp, &rsi_dns_static_rsp, copy_length);
+  } else {
+    // Timed out or refused: drop any reply that arrives later
+    rsi_driver_cb_non_rom->nwk_app_buffer        = NULL;
+    rsi_driver_cb_non_rom->nwk_app_buffer_length = 0;
+  }
+
+#ifdef RSI_WITH_OS
+  rsi_mutex_unlock(&rsi_dns_mutex);
+#endif
 
   return status;
 }
